@@ -1,0 +1,31 @@
+name: Buduj CAN_most.exe
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Instalacja
+        run: python -m pip install -r requirements.txt
+      - name: Budowa exe
+        run: >
+          python -m PyInstaller --noconfirm --onefile --noconsole --name CAN_most
+          --collect-submodules can.interfaces
+          --collect-all gs_usb --collect-all libusb_package
+          --hidden-import serial.tools.list_ports
+          CAN_most_okno.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CAN_most
+          path: dist/CAN_most.exe
+      - name: Wydanie (tylko dla tagu)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/CAN_most.exe

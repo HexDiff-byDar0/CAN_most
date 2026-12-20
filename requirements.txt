@@ -1,0 +1,6 @@
+python-can>=4.3
+pyserial
+pyusb
+gs_usb
+libusb-package
+pyinstaller
