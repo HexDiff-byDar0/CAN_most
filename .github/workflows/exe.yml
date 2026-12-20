@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -24,8 +26,9 @@ jobs:
         with:
           name: CAN_most
           path: dist/CAN_most.exe
-      - name: Wydanie (tylko dla tagu)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Wydanie (Releases)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: CAN_most build ${{ github.run_number }}
           files: dist/CAN_most.exe
