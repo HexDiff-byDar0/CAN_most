@@ -185,13 +185,59 @@ class Silnik:
             except Exception: pass
         self.a = self.b = None
 
-def otworz_magistrale(typ, kanal, predkosc, baud):
+TYPY = ["slcan", "gs_usb", "pcan", "socketcan", "kvaser", "vector", "usb2can", "canalystii", "seeedstudio", "virtual"]
+
+def otworz_magistrale(typ, kanal, predkosc, baud, opcje=""):
+    """typ: interfejs python-can. slcan = CANable z firmware slcan (port COM);
+    gs_usb = CANable z firmware candlelight / adaptery gs_usb (kanal = numer 0,1,... urzadzenia)."""
+    kanal = str(kanal).strip()
     kw = dict(interface=typ)
     if typ != "virtual": kw["bitrate"] = predkosc
     if typ == "slcan": kw.update(channel=kanal, ttyBaudrate=baud)
-    elif typ == "gs_usb": kw.update(channel=0, index=int(kanal))
+    elif typ == "gs_usb":
+        kw.update(channel=int(kanal or 0), index=int(kanal or 0))
+    elif typ in ("pcan", "kvaser", "vector", "canalystii", "usb2can"):
+        kw.update(channel=int(kanal) if kanal.isdigit() else kanal)
     else: kw.update(channel=kanal)
+    if opcje.strip():
+        kw.update(json.loads(opcje))          # dodatkowe parametry, np. {"fd": false}
     return can.Bus(**kw)
+
+def wykryj_adaptery():
+    """Tekstowy raport: porty COM, urzadzenia USB (VID:PID), konfiguracje wykryte przez python-can."""
+    out = []
+    try:
+        from serial.tools import list_ports
+        p = list(list_ports.comports())
+        out.append("== Porty szeregowe (CANable z firmware slcan pojawia sie tutaj) ==")
+        for x in p:
+            vp = f"{x.vid:04X}:{x.pid:04X}" if x.vid else "----:----"
+            out.append(f"  {x.device:8s} {vp}  {x.description}")
+        if not p: out.append("  (brak)")
+    except Exception as e:
+        out.append(f"== Porty szeregowe: błąd: {e}")
+    out.append("")
+    try:
+        import usb.core, usb.util
+        out.append("== Urządzenia USB (VID:PID) ==")
+        n = 0
+        for d in usb.core.find(find_all=True):
+            try: pr = usb.util.get_string(d, d.iProduct) if d.iProduct else ""
+            except Exception: pr = ""
+            ZN = {(0x1D50, 0x606F): "  <- candlelight / gs_usb", (0xAD50, 0x60C4): "  <- CANable (slcan)"}
+            out.append(f"  {d.idVendor:04X}:{d.idProduct:04X}  {pr}{ZN.get((d.idVendor, d.idProduct), '')}"); n += 1
+        if not n: out.append("  (nic nie widać – brak sterownika libusb?)")
+    except Exception as e:
+        out.append(f"== USB: niedostępne ({e.__class__.__name__}: {e})")
+    out.append("")
+    out.append("== Wykryte przez python-can ==")
+    for iface in ("gs_usb", "slcan", "pcan", "usb2can", "canalystii", "seeedstudio", "kvaser", "vector"):
+        try:
+            c = can.detect_available_configs(iface)
+            for x in c: out.append(f"  {iface}: {x}")
+        except Exception as e:
+            out.append(f"  {iface}: (błąd: {e.__class__.__name__})")
+    return "\n".join(out)
 
 # ----------------------------------------------------------------- GUI
 KIER_ETYKIETY = {"auto>mfd": "auto → MFD", "mfd>auto": "MFD → auto", "oba": "oba kierunki"}
@@ -205,7 +251,7 @@ class Okno(tk.Tk):
         self.silnik = Silnik()
         self.klucze = {}
         self.reguly = []
-        self.cfg = dict(typ="slcan", auto="COM13", mfd="COM14", predkosc="500000", baud="2000000")
+        self.cfg = dict(typ_a="gs_usb", auto="0", opcje_a="", typ_b="slcan", mfd="COM3", opcje_b="", predkosc="500000", baud="2000000")
         self.wczytaj_cfg()
         self.zbuduj()
         try: self.silnik.ustaw_reguly(self.reguly)
@@ -216,22 +262,26 @@ class Okno(tk.Tk):
 
     # ---- ukladanie okna
     def zbuduj(self):
-        g = ttk.LabelFrame(self, text="Połączenie"); g.pack(fill="x", padx=8, pady=6)
+        g = ttk.LabelFrame(self, text="Połączenie (każda strona może mieć inny adapter)"); g.pack(fill="x", padx=8, pady=6)
         self.v = {k: tk.StringVar(value=self.cfg[k]) for k in self.cfg}
-        def poz(c, t, k, w=10, lista=None):
-            ttk.Label(g, text=t).grid(row=0, column=c*2, padx=(8, 2), pady=6, sticky="e")
-            if lista: e = ttk.Combobox(g, textvariable=self.v[k], values=lista, width=w)
-            else: e = ttk.Entry(g, textvariable=self.v[k], width=w)
-            e.grid(row=0, column=c*2+1, padx=2); return e
-        poz(0, "Typ:", "typ", 10, ["slcan", "gs_usb", "pcan", "socketcan", "kvaser", "vector", "virtual"])
-        poz(1, "Strona AUTA (kanał):", "auto", 10)
-        poz(2, "Strona MFD (kanał):", "mfd", 10)
-        poz(3, "Bitrate:", "predkosc", 8)
-        poz(4, "Baud portu (slcan):", "baud", 9)
-        self.przycisk = ttk.Button(g, text="▶ Start", command=self.przelacz); self.przycisk.grid(row=0, column=10, padx=10)
+        def wiersz(r, tytul, kt, kk, ko, podp):
+            ttk.Label(g, text=tytul, font=("TkDefaultFont", 9, "bold")).grid(row=r, column=0, padx=(8, 4), pady=4, sticky="e")
+            ttk.Label(g, text="typ:").grid(row=r, column=1, sticky="e")
+            ttk.Combobox(g, textvariable=self.v[kt], values=TYPY, width=11).grid(row=r, column=2, padx=2)
+            ttk.Label(g, text="kanał / port:").grid(row=r, column=3, sticky="e", padx=(8, 2))
+            ttk.Entry(g, textvariable=self.v[kk], width=10).grid(row=r, column=4, padx=2)
+            ttk.Label(g, text="opcje JSON:").grid(row=r, column=5, sticky="e", padx=(8, 2))
+            ttk.Entry(g, textvariable=self.v[ko], width=22).grid(row=r, column=6, padx=2)
+            ttk.Label(g, text=podp, foreground="#666").grid(row=r, column=7, sticky="w", padx=8)
+        wiersz(0, "Strona AUTA", "typ_a", "auto", "opcje_a", "slcan: COM5   gs_usb: 0, 1…")
+        wiersz(1, "Strona MFD", "typ_b", "mfd", "opcje_b", "slcan: COM5   gs_usb: 0, 1…")
+        d = ttk.Frame(g); d.grid(row=2, column=0, columnspan=8, sticky="we", padx=8, pady=4)
+        ttk.Label(d, text="Bitrate:").pack(side="left"); ttk.Entry(d, textvariable=self.v["predkosc"], width=8).pack(side="left", padx=(2, 12))
+        ttk.Label(d, text="Baud portu (tylko slcan):").pack(side="left"); ttk.Entry(d, textvariable=self.v["baud"], width=9).pack(side="left", padx=(2, 12))
+        ttk.Button(d, text="🔍 Wykryj adaptery", command=self.wykryj).pack(side="left", padx=6)
+        self.przycisk = ttk.Button(d, text="▶ Start", command=self.przelacz); self.przycisk.pack(side="left", padx=14)
         self.chk_podmiana = tk.BooleanVar(value=True)
-        ttk.Checkbutton(g, text="podmiana włączona", variable=self.chk_podmiana,
-                        command=self.ustaw_podmiane).grid(row=0, column=11, padx=6)
+        ttk.Checkbutton(d, text="podmiana włączona", variable=self.chk_podmiana, command=self.ustaw_podmiane).pack(side="left", padx=6)
 
         pw = ttk.PanedWindow(self, orient="vertical"); pw.pack(fill="both", expand=True, padx=8)
         # reguly
@@ -360,6 +410,14 @@ class Okno(tk.Tk):
     def wyslij_okno(self):
         WyslijRamke(self)
 
+    def wykryj(self):
+        w = tk.Toplevel(self); w.title("Wykryte adaptery"); w.geometry("760x460")
+        t = tk.Text(w, font=("Consolas", 10), wrap="none"); t.pack(fill="both", expand=True)
+        t.insert("end", "Szukam…"); w.update_idletasks()
+        def pokaz():
+            txt = wykryj_adaptery(); t.delete("1.0", "end"); t.insert("end", txt)
+        w.after(50, pokaz)
+
     def ustaw_podmiane(self): self.silnik.podmiana = self.chk_podmiana.get()
 
     # ---- start/stop
@@ -367,10 +425,14 @@ class Okno(tk.Tk):
         if self.silnik.a is not None:
             self.silnik.zatrzymaj(); self.przycisk.config(text="▶ Start"); self.status.set("Zatrzymany."); return
         try:
-            typ = self.v["typ"].get(); br = int(self.v["predkosc"].get()); bd = int(self.v["baud"].get())
-            A = otworz_magistrale(typ, self.v["auto"].get(), br, bd)
-            try: B = otworz_magistrale(typ, self.v["mfd"].get(), br, bd)
-            except Exception: A.shutdown(); raise
+            br = int(self.v["predkosc"].get()); bd = int(self.v["baud"].get())
+            if (self.v["typ_a"].get(), self.v["auto"].get().strip()) == (self.v["typ_b"].get(), self.v["mfd"].get().strip()) and self.v["typ_a"].get() != "virtual":
+                raise ValueError("Strona auta i strona MFD wskazują ten sam adapter/kanał.")
+            try: A = otworz_magistrale(self.v["typ_a"].get(), self.v["auto"].get(), br, bd, self.v["opcje_a"].get())
+            except Exception as e: raise RuntimeError(f"Strona AUTA ({self.v['typ_a'].get()} {self.v['auto'].get()}): {e}")
+            try: B = otworz_magistrale(self.v["typ_b"].get(), self.v["mfd"].get(), br, bd, self.v["opcje_b"].get())
+            except Exception as e:
+                A.shutdown(); raise RuntimeError(f"Strona MFD ({self.v['typ_b'].get()} {self.v['mfd'].get()}): {e}")
         except Exception as e:
             messagebox.showerror("Nie można otworzyć adapterów", str(e)); return
         if not self.zastosuj_reguly(): A.shutdown(); B.shutdown(); return
@@ -432,7 +494,9 @@ class Okno(tk.Tk):
         except Exception: pass
     def wczytaj_cfg(self):
         try:
-            d = json.load(open(PLIK_CFG, encoding="utf-8")); self.cfg.update(d.get("cfg", {})); self.reguly = d.get("reguly", [])
+            d = json.load(open(PLIK_CFG, encoding="utf-8")); c = d.get("cfg", {})
+            if "typ" in c: c.setdefault("typ_a", c["typ"]); c.setdefault("typ_b", c["typ"])
+            self.cfg.update({k: v for k, v in c.items() if k in self.cfg}); self.reguly = d.get("reguly", [])
         except Exception:
             self.reguly = [nowa_regula()]
             self.reguly[0]["opis"] = "°F -> °C"
