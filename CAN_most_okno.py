@@ -16,7 +16,8 @@ Przyklady:
   Zamien na: ?? ?? ?? ?? ?? ?? 42 ??        (bajt 6 -> 0x42, reszta bez zmian)
   albo:     ?? ?? ?? ?? ?? ?? 40/60 ??      (ustaw bity 6:5 = 10b, reszta bitow bez zmian)
 """
-import json, os, sys, threading, time, queue, copy
+import json, os, sys, threading, time, queue, copy, csv
+from collections import deque
 import can
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -74,6 +75,21 @@ def skompiluj(r):
         nid=int(r["nowe_id"], 16) if r.get("nowe_id", "").strip() else None,
         nd=parsuj_wzorzec(r.get("nowe_dane", "")), on=r["wlaczona"])
 
+def regula_z_edycji(orig, nowe, tryb, usun, id_, ext, kier):
+    """orig: bajty ramki; nowe: lista (int|None) po edycji. -> regula (dict) lub None gdy brak zmian."""
+    zm = [i for i, x in enumerate(nowe) if x is not None and (i >= len(orig) or x != orig[i])]
+    r = nowa_regula(); r["id"] = f"{id_:X}"; r["rozszerzone"] = ext; r["kierunek"] = kier
+    n = max(len(orig), max(zm) + 1) if zm else len(orig)
+    if tryb == "wejscie" and zm:
+        warunek = " ".join(f"{orig[i]:02X}" if (i in zm and i < len(orig)) else "??" for i in range(n))
+    else:
+        warunek = ""
+    if usun:
+        r.update(akcja="usun", warunek=warunek, nowe_dane="", opis="usuń ramkę"); return r
+    if not zm: return None
+    r.update(warunek=warunek, nowe_dane=" ".join(f"{nowe[i]:02X}" if i in zm else "??" for i in range(n)), opis="z edytora ramki")
+    return r
+
 # ----------------------------------------------------------------- silnik
 class Silnik:
     def __init__(self):
@@ -85,6 +101,9 @@ class Silnik:
         self.reguly = {"auto>mfd": {}, "mfd>auto": {}}
         self.podmiana = True
         self.watki = []
+        self.kolejka = deque(maxlen=5000)     # dla podgladu w oknie
+        self.zapis = deque(maxlen=300000)     # pelny zapis do pliku
+        self.t_start = time.time()
 
     def ustaw_reguly(self, lista):
         nowe = {"auto>mfd": {}, "mfd>auto": {}}
@@ -137,10 +156,22 @@ class Silnik:
                 s["tl"] = t; s["n"] += 1
                 s["we"] = bytes(m.data); s["wy"] = bytes(wyj.data) if wyj is not None else b""
                 s["zm"] = zm; s["us"] = us
+            wpis = (t - self.t_start, kier, m.arbitration_id, bool(m.is_extended_id), bytes(m.data),
+                    bytes(wyj.data) if wyj is not None else b"", zm, us, wyj.arbitration_id if wyj is not None else None)
+            self.kolejka.append(wpis); self.zapis.append(wpis)
+
+    def wstrzyknij(self, strona, id_, ext, dane):
+        """strona: 'mfd' (wysylka do wyswietlacza) lub 'auto' (wysylka do auta)"""
+        bus = self.b if strona == "mfd" else self.a
+        if bus is None: raise RuntimeError("most nie jest uruchomiony")
+        bus.send(can.Message(arbitration_id=id_, is_extended_id=ext, data=dane), timeout=0.2)
+        wpis = (time.time() - self.t_start, "auto>mfd" if strona == "mfd" else "mfd>auto", id_, ext, bytes(dane), bytes(dane), False, False, None)
+        wpis = wpis[:6] + (False, False, "WSTRZYKNIĘTA")
+        self.kolejka.append(wpis); self.zapis.append(wpis)
 
     def start(self, a, b):
         self.a, self.b = a, b
-        self.stop.clear()
+        self.stop.clear(); self.t_start = time.time()
         self.watki = [threading.Thread(target=self.petla, args=("auto>mfd", a, b), daemon=True),
                       threading.Thread(target=self.petla, args=("mfd>auto", b, a), daemon=True)]
         for t in self.watki: t.start()
@@ -170,7 +201,7 @@ class Okno(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("CAN-most – podmiana ramek")
-        self.geometry("1120x720")
+        self.geometry("1180x820")
         self.silnik = Silnik()
         self.klucze = {}
         self.reguly = []
@@ -216,17 +247,46 @@ class Okno(tk.Tk):
         for t, c in (("Dodaj", self.dodaj), ("Edytuj", self.edytuj), ("Włącz/wyłącz", self.przelacz_regule), ("Usuń", self.usun),
                      ("Zapisz do pliku…", self.zapisz_plik), ("Wczytaj z pliku…", self.wczytaj_plik)):
             ttk.Button(bt, text=t, command=c, width=17).pack(pady=2)
-        # monitor
-        fm = ttk.LabelFrame(pw, text="Ramki na żywo (dwuklik = utwórz regułę z tej ramki)"); pw.add(fm, weight=2)
+        # podglad: dwie zakladki
+        fm = ttk.LabelFrame(pw, text="Podgląd ramek (dwuklik na ramce = edytor bajtów i utworzenie reguły)"); pw.add(fm, weight=3)
+        pasek = ttk.Frame(fm); pasek.pack(fill="x", padx=4, pady=(4, 0))
+        self.pauza = tk.BooleanVar(value=False); self.autoprz = tk.BooleanVar(value=True)
+        self.tylko_zm = tk.BooleanVar(value=False)
+        self.filtr = tk.StringVar(value="")
+        ttk.Checkbutton(pasek, text="⏸ Pauza", variable=self.pauza).pack(side="left", padx=4)
+        ttk.Checkbutton(pasek, text="autoprzewijanie", variable=self.autoprz).pack(side="left", padx=4)
+        ttk.Checkbutton(pasek, text="tylko zmienione/usunięte", variable=self.tylko_zm).pack(side="left", padx=4)
+        ttk.Label(pasek, text="Filtr ID (hex, spacje; puste = wszystkie):").pack(side="left", padx=(12, 2))
+        ttk.Entry(pasek, textvariable=self.filtr, width=22).pack(side="left")
+        ttk.Button(pasek, text="Wyczyść", command=self.wyczysc).pack(side="left", padx=8)
+        ttk.Button(pasek, text="Zapisz log (CSV)…", command=self.zapisz_log).pack(side="left", padx=2)
+        ttk.Button(pasek, text="Wyślij ramkę…", command=self.wyslij_okno).pack(side="right", padx=4)
+        ttk.Button(pasek, text="Edytuj zaznaczoną…", command=self.z_monitora).pack(side="right", padx=4)
+        self.nb = ttk.Notebook(fm); self.nb.pack(fill="both", expand=True, padx=4, pady=4)
+        # zakladka 1: strumien wszystkich ramek
+        f1 = ttk.Frame(self.nb); self.nb.add(f1, text="Strumień – wszystkie ramki")
+        self.ts = ttk.Treeview(f1, columns=("t", "kier", "id", "dlc", "we", "wy", "st"), show="headings", height=12)
+        for k, t, w in (("t", "Czas [s]", 80), ("kier", "Kierunek", 100), ("id", "ID", 80), ("dlc", "DLC", 40),
+                        ("we", "Dane wejście", 230), ("wy", "Dane wyjście", 230), ("st", "Status", 130)):
+            self.ts.heading(k, text=t); self.ts.column(k, width=w, anchor="w")
+        sb1 = ttk.Scrollbar(f1, command=self.ts.yview); self.ts.configure(yscrollcommand=sb1.set)
+        self.ts.pack(side="left", fill="both", expand=True); sb1.pack(side="left", fill="y")
+        self.ts.tag_configure("zm", background="#ffe9a8"); self.ts.tag_configure("us", background="#f6b8b8")
+        self.ts.tag_configure("wst", background="#cfe8ff")
+        self.ts.bind("<Double-1>", lambda e: self.z_monitora("ts"))
+        self.wpisy_ts = {}
+        # zakladka 2: ostatnia ramka kazdego ID
+        f2 = ttk.Frame(self.nb); self.nb.add(f2, text="Wg ID – ostatnia ramka")
         kol2 = ("kier", "id", "n", "okres", "we", "wy", "zm")
-        self.tm = ttk.Treeview(fm, columns=kol2, show="headings", height=14)
+        self.tm = ttk.Treeview(f2, columns=kol2, show="headings", height=12)
         for k, t, w in (("kier", "Kierunek", 100), ("id", "ID", 70), ("n", "Liczba", 70), ("okres", "Okres [ms]", 80),
                         ("we", "Dane wejście", 250), ("wy", "Dane wyjście", 250), ("zm", "Status", 120)):
             self.tm.heading(k, text=t); self.tm.column(k, width=w, anchor="w")
-        sb = ttk.Scrollbar(fm, command=self.tm.yview); self.tm.configure(yscrollcommand=sb.set)
-        self.tm.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4); sb.pack(side="left", fill="y", pady=4)
+        sb = ttk.Scrollbar(f2, command=self.tm.yview); self.tm.configure(yscrollcommand=sb.set)
+        self.tm.pack(side="left", fill="both", expand=True); sb.pack(side="left", fill="y")
         self.tm.tag_configure("zm", background="#ffe9a8"); self.tm.tag_configure("us", background="#f6b8b8")
-        self.tm.bind("<Double-1>", self.z_monitora)
+        self.tm.bind("<Double-1>", lambda e: self.z_monitora("tm"))
+        self.cykle = {}
         self.status = tk.StringVar(value="Zatrzymany.")
         ttk.Label(self, textvariable=self.status, relief="sunken", anchor="w").pack(fill="x", padx=8, pady=6)
 
@@ -264,17 +324,42 @@ class Okno(tk.Tk):
     def przelacz_regule(self):
         i = self.wybrana()
         if i is not None: self.reguly[i]["wlaczona"] ^= True; self.zastosuj_reguly()
-    def z_monitora(self, _=None):
-        s = self.tm.selection()
-        if not s: return
-        kier, id_, ext = self.klucze.get(s[0], (None, None, None))
-        if kier is None: return
-        st = self.silnik.stat.get((kier, id_, ext))
-        r = nowa_regula(); r["id"] = f"{id_:X}"; r["rozszerzone"] = ext; r["kierunek"] = kier
-        if st:
-            hexs = " ".join(f"{b:02X}" for b in st["we"])
-            r["warunek"] = hexs; r["nowe_dane"] = hexs
-        self.dodaj(r)
+    def z_monitora(self, zrodlo=None):
+        zr = zrodlo if zrodlo in ("ts", "tm") else ("ts" if self.nb.index(self.nb.select()) == 0 else "tm")
+        if zr == "ts":
+            sel = self.ts.selection()
+            if not sel or sel[0] not in self.wpisy_ts: return
+            _, kier, id_, ext, we, wy, *_ = self.wpisy_ts[sel[0]]
+        else:
+            sel = self.tm.selection()
+            if not sel: return
+            kier, id_, ext = self.klucze.get(sel[0], (None, None, None))
+            if kier is None: return
+            st = self.silnik.stat.get((kier, id_, ext)); we = st["we"] if st else b""
+        EdytorRamki(self, kier, id_, ext, we)
+
+    def dodaj_z_edytora(self, r):
+        self.reguly.append(r); self.zastosuj_reguly()
+
+    def wyczysc(self):
+        self.ts.delete(*self.ts.get_children()); self.wpisy_ts.clear()
+        self.silnik.kolejka.clear(); self.silnik.zapis.clear()
+
+    def zapisz_log(self):
+        p = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not p: return
+        hexs = lambda b: " ".join(f"{x:02X}" for x in b)
+        with open(p, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["czas_s", "kierunek", "id_hex", "rozszerzone", "dane_wejscie", "dane_wyjscie", "status"])
+            for (t, k, i, e, we, wy, zm, us, x) in list(self.silnik.zapis):
+                st = x if isinstance(x, str) else ("usunieta" if us else ("zmieniona" if zm else ""))
+                w.writerow([f"{t:.4f}", k, f"{i:X}", int(e), hexs(we), hexs(wy), st])
+        messagebox.showinfo("Zapisano", f"Zapisano {len(self.silnik.zapis)} ramek.")
+
+    def wyslij_okno(self):
+        WyslijRamke(self)
+
     def ustaw_podmiane(self): self.silnik.podmiana = self.chk_podmiana.get()
 
     # ---- start/stop
@@ -294,9 +379,36 @@ class Okno(tk.Tk):
         self.silnik.start(A, B); self.przycisk.config(text="■ Stop"); self.zapisz_cfg()
 
     # ---- odswiezanie
+    def pokaz_strumien(self):
+        if self.pauza.get(): return
+        hexs = lambda b: " ".join(f"{x:02X}" for x in b)
+        try:
+            flt = {int(x, 16) for x in self.filtr.get().replace(",", " ").split()}
+        except ValueError:
+            flt = set()
+        tylko = self.tylko_zm.get(); n = 0; ostatni = None
+        while self.silnik.kolejka and n < 400:
+            try: w = self.silnik.kolejka.popleft()
+            except IndexError: break
+            t, kier, id_, ext, we, wy, zm, us, x = w
+            if flt and id_ not in flt: continue
+            wst = isinstance(x, str)
+            if tylko and not (zm or us or wst): continue
+            st = x if wst else ("USUNIĘTA" if us else ("ZMIENIONA" if zm else ""))
+            tag = ("wst",) if wst else (("us",) if us else (("zm",) if zm else ()))
+            iid = self.ts.insert("", "end", values=(f"{t:.3f}", KIER_ETYKIETY[kier], f"{id_:X}" + ("x" if ext else ""), len(we),
+                                 hexs(we), "—" if us else hexs(wy), st), tags=tag)
+            self.wpisy_ts[iid] = w; ostatni = iid; n += 1
+        dzieci = self.ts.get_children()
+        if len(dzieci) > 2000:
+            for iid in dzieci[:len(dzieci) - 2000]:
+                self.ts.delete(iid); self.wpisy_ts.pop(iid, None)
+        if ostatni and self.autoprz.get(): self.ts.see(ostatni)
+
     def odswiez(self):
         with self.silnik.lock:
             dane = {k: dict(v) for k, v in self.silnik.stat.items()}; l = dict(self.silnik.licz)
+        self.pokaz_strumien()
         self.klucze = {}
         sel = self.tm.selection(); sel_k = sel[0] if sel else None
         for k in sorted(dane, key=lambda x: (x[0], x[1])):
@@ -374,6 +486,98 @@ class Dialog(tk.Toplevel):
         except Exception as e:
             messagebox.showerror("Błędna reguła", str(e), parent=self); return
         self.wynik = r; self.destroy()
+
+class EdytorRamki(tk.Toplevel):
+    """Edycja bajtow konkretnej ramki -> tworzy regule podmiany (bajty zmienione = nowe wartosci)."""
+    def __init__(self, rodzic, kier, id_, ext, dane):
+        super().__init__(rodzic); self.title(f"Edytor ramki ID {id_:X}"); self.transient(rodzic); self.grab_set()
+        self.rodzic = rodzic; self.kier = kier; self.id_ = id_; self.ext = ext; self.orig = bytes(dane)
+        f = ttk.Frame(self, padding=10); f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"ID {id_:X}{'x' if ext else ''}   kierunek: {KIER_ETYKIETY[kier]}   DLC: {len(dane)}",
+                  font=("TkDefaultFont", 10, "bold")).grid(row=0, column=0, columnspan=9, pady=(0, 8), sticky="w")
+        self.ent = []
+        n = max(len(dane), 1)
+        for i in range(n):
+            ttk.Label(f, text=f"B{i}").grid(row=1, column=i, padx=3)
+            ttk.Label(f, text=f"{dane[i]:02X}" if i < len(dane) else "--", foreground="#666").grid(row=2, column=i, padx=3)
+            v = tk.StringVar(value=f"{dane[i]:02X}" if i < len(dane) else "")
+            e = ttk.Entry(f, textvariable=v, width=4, justify="center"); e.grid(row=3, column=i, padx=3, pady=2)
+            self.ent.append(v)
+        ttk.Label(f, text="oryginał", foreground="#666").grid(row=2, column=n, padx=6, sticky="w")
+        ttk.Label(f, text="nowa wartość").grid(row=3, column=n, padx=6, sticky="w")
+        self.tryb = tk.StringVar(value="wejscie")
+        ttk.Radiobutton(f, variable=self.tryb, value="wejscie", text="podmieniaj tylko, gdy zmieniane bajty mają wartość oryginalną (np. 22 → 42)").grid(
+            row=4, column=0, columnspan=9, sticky="w", pady=(10, 0))
+        ttk.Radiobutton(f, variable=self.tryb, value="zawsze", text="podmieniaj zawsze (każda ramka o tym ID)").grid(row=5, column=0, columnspan=9, sticky="w")
+        self.usun = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, variable=self.usun, text="zamiast zmiany – usuń tę ramkę (nie przesyłaj)").grid(row=6, column=0, columnspan=9, sticky="w", pady=(6, 0))
+        ttk.Label(f, foreground="#555", text="Zmień tylko te bajty, które mają być inne – reszta zostanie bez zmian (??).").grid(
+            row=7, column=0, columnspan=9, sticky="w", pady=6)
+        b = ttk.Frame(f); b.grid(row=8, column=0, columnspan=9, pady=6)
+        ttk.Button(b, text="Utwórz regułę", command=self.ok).pack(side="left", padx=6)
+        ttk.Button(b, text="Anuluj", command=self.destroy).pack(side="left")
+
+    def ok(self):
+        try:
+            nowe = []
+            for i, v in enumerate(self.ent):
+                t = v.get().strip()
+                nowe.append(None if t == "" else int(t, 16))
+            for x in nowe:
+                if x is not None and not 0 <= x <= 255: raise ValueError("bajt poza zakresem")
+        except ValueError as e:
+            messagebox.showerror("Błąd", f"Niepoprawny bajt: {e}", parent=self); return
+        r = regula_z_edycji(self.orig, nowe, self.tryb.get(), self.usun.get(), self.id_, self.ext, self.kier)
+        if r is None: messagebox.showinfo("Brak zmian", "Nie zmieniono żadnego bajtu.", parent=self); return
+        self.rodzic.dodaj_z_edytora(r); self.destroy()
+
+class WyslijRamke(tk.Toplevel):
+    """Reczne wyslanie ramki (jednorazowo lub cyklicznie) do wyswietlacza albo do auta."""
+    def __init__(self, rodzic):
+        super().__init__(rodzic); self.title("Wyślij ramkę"); self.transient(rodzic)
+        self.rodzic = rodzic; self.zadanie = None
+        self.v = dict(strona=tk.StringVar(value="do MFD"), id=tk.StringVar(value="390"), ext=tk.BooleanVar(value=False),
+                      dane=tk.StringVar(value="F7 2B 11 0F FD FA 42 00"), okres=tk.StringVar(value="100"))
+        f = ttk.Frame(self, padding=10); f.pack()
+        def w(i, t, widget): ttk.Label(f, text=t).grid(row=i, column=0, sticky="e", padx=4, pady=4); widget.grid(row=i, column=1, sticky="we", padx=4)
+        w(0, "Wyślij:", ttk.Combobox(f, textvariable=self.v["strona"], values=["do MFD", "do auta"], state="readonly"))
+        w(1, "ID (hex):", ttk.Entry(f, textvariable=self.v["id"], width=12))
+        w(2, "", ttk.Checkbutton(f, text="ID rozszerzone (29-bit)", variable=self.v["ext"]))
+        w(3, "Dane (hex):", ttk.Entry(f, textvariable=self.v["dane"], width=34))
+        w(4, "Okres [ms] (0 = raz):", ttk.Entry(f, textvariable=self.v["okres"], width=8))
+        ttk.Label(f, foreground="#a00", text="Uwaga: „do auta” wstrzykuje ramkę do magistrali samochodu.").grid(row=5, column=0, columnspan=2, pady=4)
+        b = ttk.Frame(f); b.grid(row=6, column=0, columnspan=2, pady=6)
+        self.btn = ttk.Button(b, text="Wyślij", command=self.wyslij); self.btn.pack(side="left", padx=6)
+        ttk.Button(b, text="Stop / zamknij", command=self.zamknij).pack(side="left")
+        self.protocol("WM_DELETE_WINDOW", self.zamknij)
+
+    def pobierz(self):
+        wz = parsuj_wzorzec(self.v["dane"].get(), dozwol_maske=False)
+        if any(x is None for x in wz): raise ValueError("w danych nie może być ??")
+        return ("mfd" if self.v["strona"].get() == "do MFD" else "auto"), int(self.v["id"].get(), 16), self.v["ext"].get(), bytes(x[0] for x in wz), int(self.v["okres"].get() or 0)
+
+    def wyslij(self):
+        if self.zadanie: self.zatrzymaj_cykl(); return
+        try:
+            self.args = self.pobierz()
+            self.rodzic.silnik.wstrzyknij(*self.args[:4])
+        except Exception as e:
+            messagebox.showerror("Błąd", str(e), parent=self); return
+        if self.args[4] > 0:
+            self.btn.config(text="■ Zatrzymaj cykl"); self.zadanie = self.after(max(self.args[4], 5), self.cykl)
+
+    def cykl(self):
+        try: self.rodzic.silnik.wstrzyknij(*self.args[:4])
+        except Exception as e:
+            self.zatrzymaj_cykl(); messagebox.showerror("Błąd", str(e), parent=self); return
+        self.zadanie = self.after(max(self.args[4], 5), self.cykl)
+
+    def zatrzymaj_cykl(self):
+        if self.zadanie: self.after_cancel(self.zadanie); self.zadanie = None
+        self.btn.config(text="Wyślij")
+
+    def zamknij(self):
+        self.zatrzymaj_cykl(); self.destroy()
 
 if __name__ == "__main__":
     Okno().mainloop()
