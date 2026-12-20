@@ -101,6 +101,8 @@ class Silnik:
         self.reguly = {"auto>mfd": {}, "mfd>auto": {}}
         self.podmiana = True
         self.watki = []
+        self.ostatni_blad = ""
+        self.rx = dict(a=0, b=0); self.tx = dict(a=0, b=0)
         self.kolejka = deque(maxlen=5000)     # dla podgladu w oknie
         self.zapis = deque(maxlen=300000)     # pelny zapis do pliku
         self.t_start = time.time()
@@ -134,15 +136,17 @@ class Silnik:
         while not self.stop.is_set():
             try:
                 m = z.recv(timeout=0.2)
-            except Exception:
-                with self.lock: self.licz["bl"] += 1
+            except Exception as e:
+                with self.lock: self.licz["bl"] += 1; self.ostatni_blad = f"odbiór ({kier.split('>')[0]}): {e}"
                 time.sleep(0.01); continue
             if m is None or m.is_error_frame: continue
+            self.rx["a" if kier == "auto>mfd" else "b"] += 1
             wyj, zm, us = self.przetworz(kier, m)
             if wyj is not None:
-                try: do.send(wyj, timeout=0.05)
-                except Exception:
-                    with self.lock: self.licz["bl"] += 1
+                try:
+                    do.send(wyj, timeout=0.05); self.tx["b" if kier == "auto>mfd" else "a"] += 1
+                except Exception as e:
+                    with self.lock: self.licz["bl"] += 1; self.ostatni_blad = f"wysyłka ({'MFD' if kier == 'auto>mfd' else 'auto'}): {e}"
             t = time.time()
             with self.lock:
                 self.licz["ab" if kier == "auto>mfd" else "ba"] += 1
@@ -437,6 +441,7 @@ class Okno(tk.Tk):
             messagebox.showerror("Nie można otworzyć adapterów", str(e)); return
         if not self.zastosuj_reguly(): A.shutdown(); B.shutdown(); return
         self.silnik.stat.clear(); self.silnik.licz = dict(ab=0, ba=0, zm=0, usun=0, bl=0)
+        self.silnik.rx = dict(a=0, b=0); self.silnik.tx = dict(a=0, b=0); self.silnik.ostatni_blad = ""
         self.silnik.podmiana = self.chk_podmiana.get()
         self.silnik.start(A, B); self.przycisk.config(text="■ Stop"); self.zapisz_cfg()
 
@@ -483,7 +488,9 @@ class Okno(tk.Tk):
             if self.tm.exists(iid): self.tm.item(iid, values=vals, tags=tag)
             else: self.tm.insert("", "end", iid=iid, values=vals, tags=tag)
         if self.silnik.a is not None:
-            self.status.set(f"Działa.  auto→MFD: {l['ab']}   MFD→auto: {l['ba']}   zmienione: {l['zm']}   usunięte: {l['usun']}   błędy: {l['bl']}")
+            sl = self.silnik
+            self.status.set(f"Działa.  odebrane z auta: {sl.rx['a']}  wysłane do MFD: {sl.tx['b']}   |   odebrane z MFD: {sl.rx['b']}  wysłane do auta: {sl.tx['a']}   |   zmienione: {l['zm']}  usunięte: {l['usun']}  błędy: {l['bl']}"
+                            + (f"   |   ostatni błąd: {sl.ostatni_blad}" if sl.ostatni_blad else ""))
         self.after(300, self.odswiez)
 
     # ---- konfiguracja
