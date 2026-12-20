@@ -62,6 +62,80 @@ def zastosuj(wz, dane):
         d.append(0 if t is None else t[0])
     return bytes(d)
 
+# Kandydaci do testu: (ID, bajt, maska stalych bitow w logu, ich wartosc w logu) - tylko bajty czytane przez firmware
+KANDYDACI = [
+    (0x139, 1, 0xF0, 0x30),
+    (0x139, 4, 0xFF, 0x08),
+    (0x228, 2, 0xFF, 0x40),
+    (0x241, 4, 0xFF, 0x00),
+    (0x245, 4, 0xFF, 0x4C),
+    (0x321, 1, 0xF0, 0x30),
+    (0x321, 4, 0xFF, 0x00),
+    (0x321, 5, 0xFF, 0x00),
+    (0x321, 6, 0xFF, 0x04),
+    (0x321, 7, 0xFF, 0x0F),
+    (0x322, 2, 0xFF, 0x06),
+    (0x322, 3, 0xFF, 0x05),
+    (0x322, 5, 0xFF, 0x10),
+    (0x322, 6, 0xFF, 0x00),
+    (0x325, 1, 0xF0, 0x70),
+    (0x325, 2, 0xFF, 0xC1),
+    (0x325, 3, 0xFF, 0x00),
+    (0x325, 4, 0xFF, 0x00),
+    (0x328, 4, 0xFF, 0x00),
+    (0x32B, 4, 0xDF, 0x00),
+    (0x32B, 5, 0xFF, 0x00),
+    (0x345, 2, 0xFF, 0x41),
+    (0x345, 3, 0xFF, 0x3D),
+    (0x345, 4, 0xFF, 0x3E),
+    (0x390, 2, 0xFF, 0x11),
+    (0x390, 3, 0xFF, 0x0E),
+    (0x390, 4, 0xFF, 0x61),
+    (0x390, 5, 0xFF, 0xFA),
+    (0x390, 6, 0xFF, 0x03),
+    (0x393, 3, 0xFF, 0x90),
+    (0x39A, 1, 0xF0, 0x90),
+    (0x39A, 6, 0xF0, 0x00),
+    (0x39A, 7, 0xFF, 0x41),
+    (0x3AC, 2, 0xFF, 0x0F),
+    (0x3AC, 4, 0xFF, 0x40),
+    (0x3AC, 6, 0xFF, 0x00),
+    (0x3AC, 7, 0xFF, 0x03),
+    (0x3B6, 1, 0xFF, 0x00),
+    (0x3B6, 2, 0xFF, 0x07),
+    (0x3B6, 4, 0xFF, 0x00),
+    (0x3BC, 2, 0xFF, 0x00),
+    (0x3BC, 6, 0xFF, 0x00),
+    (0x3E5, 3, 0xFF, 0x00),
+    (0x3E5, 4, 0xFF, 0x00),
+    (0x3E5, 5, 0xFF, 0x00),
+    (0x3E5, 6, 0xFF, 0x00),
+    (0x3E5, 7, 0xFF, 0x00),
+    (0x40B, 7, 0xFF, 0x00),
+    (0x422, 1, 0xFF, 0x00),
+    (0x422, 4, 0xFF, 0xFF),
+    (0x432, 1, 0xFF, 0xE4),
+    (0x651, 3, 0xFF, 0x02),
+    (0x651, 4, 0xFF, 0x40),
+    (0x651, 6, 0xFF, 0xA0),
+    (0x672, 2, 0xDE, 0x04),
+    (0x672, 3, 0xFF, 0x98),
+    (0x672, 4, 0xFF, 0x20),
+    (0x672, 5, 0xFF, 0xFC),
+    (0x672, 6, 0xFF, 0x52),
+    (0x68C, 1, 0xF0, 0x10),
+    (0x68C, 2, 0x12, 0x12),
+    (0x68C, 3, 0xFF, 0x00),
+    (0x68C, 7, 0xFF, 0x00),
+    (0x68D, 7, 0xFD, 0x00),
+    (0x6B1, 2, 0xFF, 0x6A),
+    (0x6B1, 3, 0xFF, 0x1E),
+    (0x6B1, 4, 0xFF, 0x24),
+    (0x6B1, 5, 0xFF, 0x08),
+    (0x6B1, 6, 0xFF, 0x94),
+    (0x6B1, 7, 0xFF, 0x35)
+]
+
 # ----------------------------------------------------------------- regula
 def nowa_regula():
     return dict(wlaczona=True, opis="", id="390", rozszerzone=False, kierunek="auto>mfd",
@@ -102,6 +176,7 @@ class Silnik:
         self.podmiana = True
         self.watki = []
         self.ostatni_blad = ""
+        self.test = None
         self.rx = dict(a=0, b=0); self.tx = dict(a=0, b=0)
         self.kolejka = deque(maxlen=5000)     # dla podgladu w oknie
         self.zapis = deque(maxlen=300000)     # pelny zapis do pliku
@@ -119,6 +194,15 @@ class Silnik:
     def przetworz(self, kier, m):
         """-> (ramka_wyj lub None, zmieniona, usunieta)"""
         if m.is_remote_frame or m.is_error_frame: return m, False, False
+        t = self.test
+        if t is not None and kier == "auto>mfd" and m.arbitration_id == t[0] and not m.is_extended_id and len(m.data) > t[1]:
+            dd = bytearray(m.data); dd[t[1]] ^= t[2]
+            m = can.Message(arbitration_id=m.arbitration_id, is_extended_id=False, data=bytes(dd))
+            wyn = self.przetworz_reguly(kier, m)
+            return wyn[0], True, wyn[2]
+        return self.przetworz_reguly(kier, m)
+
+    def przetworz_reguly(self, kier, m):
         rl = self.reguly[kier].get((m.arbitration_id, bool(m.is_extended_id))) if self.podmiana else None
         if not rl: return m, False, False
         dane = bytes(m.data); id_ = m.arbitration_id; zm = False
@@ -284,6 +368,7 @@ class Okno(tk.Tk):
         ttk.Label(d, text="Baud portu (tylko slcan):").pack(side="left"); ttk.Entry(d, textvariable=self.v["baud"], width=9).pack(side="left", padx=(2, 12))
         ttk.Button(d, text="🔍 Wykryj adaptery", command=self.wykryj).pack(side="left", padx=6)
         self.przycisk = ttk.Button(d, text="▶ Start", command=self.przelacz); self.przycisk.pack(side="left", padx=14)
+        ttk.Button(d, text="🧪 Test bitów (szukanie °C/°F)", command=lambda: TestBitow(self)).pack(side="left", padx=6)
         self.chk_podmiana = tk.BooleanVar(value=True)
         ttk.Checkbutton(d, text="podmiana włączona", variable=self.chk_podmiana, command=self.ustaw_podmiane).pack(side="left", padx=6)
 
@@ -557,6 +642,89 @@ class Dialog(tk.Toplevel):
         except Exception as e:
             messagebox.showerror("Błędna reguła", str(e), parent=self); return
         self.wynik = r; self.destroy()
+
+class TestBitow(tk.Toplevel):
+    """Automatyczne odwracanie stalych bitow w ramkach (strona auto->MFD), krok po kroku.
+    Ty patrzysz na MFD i klikasz 'ZMIENIŁO SIĘ', gdy temperatura/jednostka zmieni wygląd."""
+    def __init__(self, rodzic):
+        super().__init__(rodzic); self.title("Test bitów – szukanie jednostki"); self.geometry("640x520")
+        self.rodzic = rodzic; self.silnik = rodzic.silnik
+        self.lista = [dict(id=i, bajt=b, xor=m, opis="cały bajt") for (i, b, m, w) in KANDYDACI]
+        self.i = -1; self.zadanie = None; self.trafienia = []; self.tryb = "bajty"; self.zapas = None
+        f = ttk.Frame(self, padding=8); f.pack(fill="both", expand=True)
+        ttk.Label(f, justify="left", wraplength=600, text=(
+            "Most musi być uruchomiony (Start). W menu MFD wejdź na ekran z temperaturą (woda/olej/zewnętrzna).\n"
+            "Program co kilka sekund odwraca stałe bity w jednej ramce i wysyła ją do MFD. Gdy zobaczysz zmianę "
+            "(inna jednostka, inne liczby, inny ekran), kliknij „ZMIENIŁO SIĘ”. Test robisz na MFD na stole, nie w jeżdżącym aucie.")).pack(anchor="w")
+        r = ttk.Frame(f); r.pack(fill="x", pady=6)
+        ttk.Label(r, text="Czas na krok [s]:").pack(side="left")
+        self.sek = tk.StringVar(value="10"); ttk.Entry(r, textvariable=self.sek, width=5).pack(side="left", padx=6)
+        self.start_btn = ttk.Button(r, text="▶ Start", command=self.start_stop); self.start_btn.pack(side="left", padx=6)
+        ttk.Button(r, text="⏭ Następny", command=self.nastepny).pack(side="left", padx=2)
+        ttk.Button(r, text="⏮ Poprzedni", command=self.poprzedni).pack(side="left", padx=2)
+        self.opis = tk.StringVar(value="Gotowy. Kliknij Start.")
+        ttk.Label(f, textvariable=self.opis, font=("TkDefaultFont", 11, "bold"), wraplength=600, justify="left").pack(anchor="w", pady=8)
+        self.postep = tk.StringVar(value=""); ttk.Label(f, textvariable=self.postep).pack(anchor="w")
+        b = ttk.Frame(f); b.pack(fill="x", pady=6)
+        ttk.Button(b, text="✔ ZMIENIŁO SIĘ", command=self.trafienie).pack(side="left", padx=4)
+        ttk.Button(b, text="Wyłącz test (przywróć)", command=self.wylacz).pack(side="left", padx=4)
+        ttk.Label(f, text="Zaznaczone trafienia:").pack(anchor="w", pady=(10, 0))
+        self.lb = tk.Listbox(f, height=10); self.lb.pack(fill="both", expand=True)
+        self.protocol("WM_DELETE_WINDOW", self.zamknij)
+
+    def ustaw(self):
+        if not (0 <= self.i < len(self.lista)): self.silnik.test = None; return
+        t = self.lista[self.i]; self.silnik.test = (t["id"], t["bajt"], t["xor"])
+        self.opis.set(f"ID 0x{t['id']:X}  bajt {t['bajt']}:  odwracam {t['opis']}  (XOR 0x{t['xor']:02X})")
+        self.postep.set(f"krok {self.i + 1} z {len(self.lista)}  –  tryb: {self.tryb}")
+
+    def krok_auto(self):
+        self.nastepny(auto=True)
+
+    def nastepny(self, auto=False):
+        if self.silnik.a is None:
+            messagebox.showinfo("Most nie działa", "Najpierw kliknij Start w głównym oknie.", parent=self); self.zatrzymaj(); return
+        self.i += 1
+        if self.i >= len(self.lista):
+            self.zatrzymaj(); self.silnik.test = None; self.opis.set("Koniec listy."); self.postep.set(""); return
+        self.ustaw()
+        if self.zadanie is not None or auto:
+            self.zadanie = self.after(int(float(self.sek.get() or 10) * 1000), self.krok_auto)
+
+    def poprzedni(self):
+        self.i = max(self.i - 2, -1); self.nastepny()
+
+    def start_stop(self):
+        if self.zadanie is not None: self.zatrzymaj(); return
+        self.start_btn.config(text="⏸ Pauza"); self.zadanie = self.after(1, self.krok_auto)
+
+    def zatrzymaj(self):
+        if self.zadanie is not None:
+            try: self.after_cancel(self.zadanie)
+            except Exception: pass
+            self.zadanie = None
+        self.start_btn.config(text="▶ Start")
+
+    def trafienie(self):
+        if not (0 <= self.i < len(self.lista)): return
+        t = self.lista[self.i]; self.zatrzymaj()
+        self.trafienia.append(t); self.lb.insert("end", f"ID 0x{t['id']:X} bajt {t['bajt']}  XOR 0x{t['xor']:02X}  ({t['opis']})")
+        if self.tryb == "bajty":
+            # doprecyzuj: pojedyncze bity tego bajtu
+            self.zapas = (self.lista, self.i)
+            m = t["xor"]
+            self.lista = [dict(id=t["id"], bajt=t["bajt"], xor=1 << k, opis=f"bit {k}") for k in range(8) if m & (1 << k)]
+            self.i = -1; self.tryb = f"doprecyzowanie bitów (ID 0x{t['id']:X}, bajt {t['bajt']})"
+            self.opis.set("Trafienie! Teraz sprawdzam pojedyncze bity tego bajtu. Kliknij Start.")
+        else:
+            self.opis.set(f"Trafienie bitowe zapisane: ID 0x{t['id']:X} bajt {t['bajt']} {t['opis']}. Możesz wrócić do pełnej listy (Wyłącz test i otwórz okno ponownie).")
+            self.silnik.test = None
+
+    def wylacz(self):
+        self.zatrzymaj(); self.silnik.test = None; self.opis.set("Test wyłączony – MFD dostaje oryginalne ramki.")
+
+    def zamknij(self):
+        self.zatrzymaj(); self.silnik.test = None; self.destroy()
 
 class EdytorRamki(tk.Toplevel):
     """Edycja bajtow konkretnej ramki -> tworzy regule podmiany (bajty zmienione = nowe wartosci)."""
